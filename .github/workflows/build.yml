@@ -1,0 +1,57 @@
+name: Windows x64 build and release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build Windows x64 executable
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mvolt-profile-switcher-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/mvolt-profile-switcher.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mvolt-profile-switcher-windows-x64
+          path: dist
+      - name: Publish new version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if (-not $version) { throw "Cargo.toml package version missing" }
+          $tag = "v$version"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "$tag already published; increment Cargo.toml version for a new release."
+            exit 0
+          }
+          gh release create $tag "dist/mvolt-profile-switcher.exe" --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "mVolt+ Profile Switcher $tag" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "Release publication failed" }
