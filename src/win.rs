@@ -73,3 +73,12 @@ pub fn run_cli(exe: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     }
     Ok(output)
 }
+
+pub fn mvolt_cli(exe: &Path, gpu_id: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut command = Vec::with_capacity(args.len() + 2);
+    if !gpu_id.is_empty() {
+        command.extend(["--gpu-id", gpu_id]);
+    }
+    command.extend_from_slice(args);
+    run_cli(exe, &command)
+}

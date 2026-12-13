@@ -1,4 +1,4 @@
-use crate::{config::{self, Config, Rule}, monitor::{Monitor, WM_STATUS}, startup,
+use crate::{config::{self, Config, Rule}, monitor::{Monitor, WM_STATUS, WM_PROFILES}, profiles, startup,
     win::{equal, from_wide, wide, Handle}};
 use std::{cell::RefCell, env, mem, ptr::{null, null_mut}, sync::{Arc, Mutex}, thread};
 use windows_sys::Win32::{
@@ -32,6 +32,11 @@ const ID_EXIT: usize = 112;
 const ID_PAUSE: usize = 113;
 const ID_STARTUP_ENABLE: usize = 114;
 const ID_STARTUP_DISABLE: usize = 115;
+const ID_MVOLT: usize = 116;
+const ID_GPU_ID: usize = 117;
+const ID_DEFAULT_PROFILE: usize = 118;
+const ID_PROFILE: usize = 119;
+const ID_REFRESH_PROFILES: usize = 120;
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
@@ -45,6 +50,10 @@ struct Ui {
     list: HWND,
     exe: HWND,
     profile: HWND,
+    profile_status: HWND,
+    profile_names: Vec<String>,
+    profile_source: Option<profiles::Source>,
+    profile_pending: Option<profiles::Request>,
     pause_button: HWND,
     startup_text: HWND,
     monitor_text: HWND,
@@ -109,6 +118,12 @@ impl Layout {
     fn edit(&self, caption: &str, bounds: (i32, i32, i32, i32)) -> HWND {
         self.control("EDIT", caption, WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 0, bounds)
     }
+    fn combo(&self, caption: &str, id: usize, bounds: (i32, i32, i32, i32)) -> HWND {
+        let hwnd = self.control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32,
+            0, id, bounds);
+        set(hwnd, caption);
+        hwnd
+    }
     fn button(&self, caption: &str, id: usize, bounds: (i32, i32, i32, i32)) -> HWND {
         self.control("BUTTON", caption, WS_TABSTOP | BS_PUSHBUTTON as u32, 0, id, bounds)
     }
@@ -155,23 +170,25 @@ impl Ui {
     fn new(hwnd: HWND, dpi: i32, mut config: Config, loaded: bool) -> Self {
         let layout = Layout { hwnd, dpi };
         layout.label("mVolt+ 可执行文件", (18, 14, 680, 20));
-        let mvolt = layout.edit(&config.mvolt, (18, 37, 579, 28));
+        let mvolt = layout.control("EDIT", &config.mvolt, WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, ID_MVOLT, (18, 37, 579, 28));
         layout.button("浏览…", ID_BROWSE_MVOLT, (607, 37, 91, 28));
-        layout.label("Default Profile（所有绑定应用退出时恢复）", (18, 76, 390, 20));
-        let default_profile = layout.edit(&config.default_profile, (18, 99, 330, 28));
+        layout.label("Default Profile（退出绑定应用后恢复）", (18, 76, 342, 20));
+        let default_profile = layout.combo(&config.default_profile, ID_DEFAULT_PROFILE, (18, 99, 330, 250));
         layout.label("GPU ID（留空使用适配器 0）", (366, 76, 332, 20));
-        let gpu_id = layout.edit(&config.gpu_id, (366, 99, 332, 28));
-        layout.label("应用绑定 · 列表越靠上优先级越高", (18, 141, 680, 20));
+        let gpu_id = layout.control("EDIT", &config.gpu_id, WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, ID_GPU_ID, (366, 99, 231, 28));
+        layout.button("刷新 Profile", ID_REFRESH_PROFILES, (607, 99, 91, 28));
+        let profile_status = layout.label("请选择 mVolt+.exe 后自动读取 Profile", (18, 133, 680, 20));
+        layout.label("应用绑定 · 列表越靠上优先级越高", (18, 159, 680, 20));
         let list = layout.control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
-            WS_EX_CLIENTEDGE, ID_LIST, (18, 164, 579, 145));
-        layout.button("上移", ID_UP, (607, 164, 91, 29));
-        layout.button("下移", ID_DOWN, (607, 201, 91, 29));
-        layout.button("删除", ID_DELETE, (607, 238, 91, 29));
+            WS_EX_CLIENTEDGE, ID_LIST, (18, 182, 579, 127));
+        layout.button("上移", ID_UP, (607, 182, 91, 29));
+        layout.button("下移", ID_DOWN, (607, 219, 91, 29));
+        layout.button("删除", ID_DELETE, (607, 256, 91, 29));
         layout.label("EXE 路径或文件名（例如 bf6.exe）", (18, 320, 680, 20));
         let exe = layout.edit("", (18, 343, 579, 28));
         layout.button("浏览…", ID_BROWSE_GAME, (607, 343, 91, 28));
         layout.label("应用专用 Profile 名称", (18, 382, 680, 20));
-        let profile = layout.edit("", (18, 405, 440, 28));
+        let profile = layout.combo("", ID_PROFILE, (18, 405, 440, 250));
         layout.button("添加", ID_ADD, (470, 405, 109, 28));
         layout.button("更新选中项", ID_UPDATE, (589, 405, 109, 28));
         layout.button("保存配置", ID_SAVE, (18, 451, 144, 34));
@@ -198,7 +215,9 @@ impl Ui {
             if taskbar_created != 0 { ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, null_mut()); }
         }
         let mut ui = Self {
-            hwnd, mvolt, gpu_id, default_profile, list, exe, profile, pause_button, startup_text,
+            hwnd, mvolt, gpu_id, default_profile, list, exe, profile, profile_status,
+            profile_names: Vec::new(), profile_source: None, profile_pending: None,
+            pause_button, startup_text,
             monitor_text, target_text, detail_text, rules: config.rules, saved, monitor,
             tray: tray(hwnd, true), taskbar_created, startup_busy: false,
             startup_result: Arc::new(Mutex::new(None)),
@@ -208,6 +227,93 @@ impl Ui {
         ui.refresh_pause();
         let _ = ui.startup(startup::Action::Query);
         ui
+    }
+
+    fn update_profile_names(&mut self, names: Vec<String>) {
+        if self.profile_names == names { return; }
+        for combo in [self.default_profile, self.profile] {
+            let current = text(combo);
+            unsafe {
+                SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+                for name in &names {
+                    SendMessageW(combo, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+                }
+            }
+            // Preserve existing rules, including names removed in mVolt+.
+            set(combo, &current);
+        }
+        self.profile_names = names;
+    }
+
+    fn load_profile_names(&mut self) {
+        let Some(source) = self.profile_source.as_ref() else { return; };
+        let vbios = source.vbios.clone();
+        match source.names() {
+            Ok(names) => {
+                let message = if names.is_empty() {
+                    format!("当前 GPU / VBIOS {vbios} 尚无已保存的 Profile")
+                } else {
+                    format!("已读取 {} 个 Profile · VBIOS {vbios}", names.len())
+                };
+                self.update_profile_names(names);
+                set(self.profile_status, &message);
+            }
+            Err(message) => {
+                self.update_profile_names(Vec::new());
+                set(self.profile_status, &message);
+            }
+        }
+    }
+
+    fn refresh_profiles(&mut self, force: bool) {
+        let request = match profiles::Request::new(&text(self.mvolt), &text(self.gpu_id)) {
+            Ok(request) => request,
+            Err(message) => {
+                self.profile_source = None;
+                self.profile_pending = None;
+                self.update_profile_names(Vec::new());
+                set(self.profile_status, &message);
+                return;
+            }
+        };
+        if self.profile_pending.as_ref() == Some(&request) { return; }
+        if !force && self.profile_source.as_ref().is_some_and(|source| source.request == request) {
+            // Read current contents when opening the dropdown, not on a timer.
+            self.load_profile_names();
+            return;
+        }
+        self.profile_source = None;
+        self.update_profile_names(Vec::new());
+        self.profile_pending = Some(request.clone());
+        set(self.profile_status, "正在识别当前 GPU 并读取 Profile…");
+        self.monitor.discover_profiles(request);
+    }
+
+    fn profile_discovered(&mut self) {
+        let result = self.monitor.profile_result.lock().unwrap().take();
+        let Some(result) = result else { return; };
+        if self.profile_pending.as_ref() != Some(&result.request) { return; }
+        self.profile_pending = None;
+        let current = profiles::Request::new(&text(self.mvolt), &text(self.gpu_id));
+        if current.as_ref().ok() != Some(&result.request) {
+            self.refresh_profiles(false);
+            return;
+        }
+        match result.result {
+            Ok(source) => {
+                self.profile_source = Some(source);
+                self.load_profile_names();
+            }
+            Err(message) => {
+                self.update_profile_names(Vec::new());
+                set(self.profile_status, &format!("Profile 读取失败：{message}"));
+            }
+        }
+    }
+
+    fn show_settings(&mut self) {
+        show(self.hwnd);
+        self.refresh_profiles(false);
     }
 
     fn selected(&self) -> Option<usize> {
@@ -328,7 +434,13 @@ impl Ui {
 
     fn command(&mut self, id: usize) -> Result<(), String> {
         match id {
-            ID_BROWSE_MVOLT => { if let Some(path) = browse(self.hwnd, "选择 mVolt+.exe") { set(self.mvolt, &path); } }
+            ID_BROWSE_MVOLT => {
+                if let Some(path) = browse(self.hwnd, "选择 mVolt+.exe") {
+                    set(self.mvolt, &path);
+                    self.refresh_profiles(false);
+                }
+            }
+            ID_REFRESH_PROFILES => self.refresh_profiles(true),
             ID_BROWSE_GAME => { if let Some(path) = browse(self.hwnd, "选择游戏 EXE") { set(self.exe, &path); } }
             ID_LIST => self.fill_selected(),
             ID_ADD => {
@@ -387,7 +499,7 @@ impl Ui {
             DestroyMenu(menu);
             PostMessageW(self.hwnd, WM_NULL, 0, 0);
             match command {
-                1 => show(self.hwnd),
+                1 => self.show_settings(),
                 2 => self.monitor.reapply(),
                 3 => { if let Err(message) = self.toggle_pause() { error(self.hwnd, &message); } }
                 4 => { DestroyWindow(self.hwnd); }
@@ -400,12 +512,29 @@ impl Ui {
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         WM_DESTROY => { tray(hwnd, false); PostQuitMessage(0); return 0; }
-        WM_SHOW_APP => { show(hwnd); return 0; }
+        WM_SHOW_APP => {
+            UI.with(|state| {
+                if let Ok(mut state) = state.try_borrow_mut() {
+                    if let Some(ui) = state.as_mut() { ui.show_settings(); }
+                }
+            });
+            return 0;
+        }
         WM_COMMAND => {
             let id = wparam & 0xffff;
             let notification = (wparam >> 16) & 0xffff;
+            if (matches!(id, ID_MVOLT | ID_GPU_ID) && notification == EN_KILLFOCUS as usize)
+                || (matches!(id, ID_DEFAULT_PROFILE | ID_PROFILE) && notification == CBN_DROPDOWN as usize)
+            {
+                UI.with(|state| {
+                    if let Ok(mut state) = state.try_borrow_mut() {
+                        if let Some(ui) = state.as_mut() { ui.refresh_profiles(false); }
+                    }
+                });
+                return 0;
+            }
             if !matches!(id, ID_BROWSE_MVOLT | ID_LIST | ID_BROWSE_GAME | ID_ADD | ID_UPDATE | ID_DELETE | ID_UP | ID_DOWN
-                | ID_SAVE | ID_REAPPLY | ID_HIDE | ID_EXIT | ID_PAUSE | ID_STARTUP_ENABLE | ID_STARTUP_DISABLE)
+                | ID_SAVE | ID_REAPPLY | ID_HIDE | ID_EXIT | ID_PAUSE | ID_STARTUP_ENABLE | ID_STARTUP_DISABLE | ID_REFRESH_PROFILES)
                 || (id == ID_LIST && notification != LBN_SELCHANGE as usize) || (id != ID_LIST && notification != 0) {
                 return DefWindowProcW(hwnd, message, wparam, lparam);
             }
@@ -419,7 +548,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             });
             return 0;
         }
-        WM_CLOSE | WM_STATUS | WM_TRAY | WM_STARTUP_STATUS | WM_POWERBROADCAST => {
+        WM_CLOSE | WM_STATUS | WM_TRAY | WM_STARTUP_STATUS | WM_PROFILES | WM_POWERBROADCAST => {
             UI.with(|state| {
                 if let Ok(mut state) = state.try_borrow_mut() {
                     if let Some(ui) = state.as_mut() {
@@ -427,10 +556,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                             WM_CLOSE => ui.hide(),
                             WM_STATUS => ui.refresh_status(),
                             WM_STARTUP_STATUS => ui.refresh_startup(),
+                            WM_PROFILES => ui.profile_discovered(),
                             // PBT_APMRESUMEAUTOMATIC: reapply after sleep/hibernate.
                             WM_POWERBROADCAST if wparam == 0x12 => ui.monitor.reapply(),
                             WM_TRAY => match lparam as u32 {
-                                WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(hwnd),
+                                WM_LBUTTONUP | WM_LBUTTONDBLCLK => ui.show_settings(),
                                 WM_RBUTTONUP => ui.tray_menu(),
                                 _ => {}
                             },
@@ -502,7 +632,13 @@ pub fn run() {
         let ui = Ui::new(hwnd, dpi, config, loaded);
         let hidden = valid && ui.tray && background;
         UI.with(|state| *state.borrow_mut() = Some(ui));
-        if !hidden { ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd); }
+        if !hidden {
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+            UI.with(|state| {
+                if let Some(ui) = state.borrow_mut().as_mut() { ui.refresh_profiles(false); }
+            });
+        }
         let mut message: MSG = mem::zeroed();
         loop {
             let result = GetMessageW(&mut message, null_mut(), 0, 0);

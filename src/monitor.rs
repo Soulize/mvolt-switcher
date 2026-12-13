@@ -1,4 +1,4 @@
-use crate::{config::{normalized_path, Config}, win::{equal, from_wide, Handle, run_cli}};
+use crate::{config::{normalized_path, Config}, profiles, win::{equal, from_wide, Handle, mvolt_cli}};
 use serde::Deserialize;
 use std::{
     io, mem, path::Path,
@@ -16,6 +16,7 @@ use windows_sys::Win32::{
 };
 
 pub const WM_STATUS: u32 = WM_APP + 1;
+pub const WM_PROFILES: u32 = WM_APP + 5;
 const HEALTHY_SCAN: Duration = Duration::from_secs(30);
 const FALLBACK_SCAN: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(8);
@@ -31,12 +32,19 @@ enum Event {
     Configure(Config),
     Wake,
     Reapply,
+    DiscoverProfiles(profiles::Request),
     Stop,
+}
+
+pub struct ProfileResult {
+    pub request: profiles::Request,
+    pub result: Result<profiles::Source, String>,
 }
 
 pub struct Monitor {
     tx: Sender<Event>,
     pub status: Arc<Mutex<Status>>,
+    pub profile_result: Arc<Mutex<Option<ProfileResult>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -56,14 +64,19 @@ impl Monitor {
             thread::spawn(move || watch(class, flag, session, tx, names, ready, pending));
         }
         let worker_status = status.clone();
+        let profile_result = Arc::new(Mutex::new(None));
+        let worker_profiles = profile_result.clone();
         let worker = thread::spawn(move || {
-            Engine::new(hwnd, worker_status, names, ready, session).run(rx, initial, pending);
+            Engine::new(hwnd, worker_status, names, ready, session).run(rx, initial, pending, worker_profiles);
         });
-        Self { tx, status, worker: Some(worker) }
+        Self { tx, status, profile_result, worker: Some(worker) }
     }
 
     pub fn configure(&self, config: Config) { let _ = self.tx.send(Event::Configure(config)); }
     pub fn reapply(&self) { let _ = self.tx.send(Event::Reapply); }
+    pub fn discover_profiles(&self, request: profiles::Request) {
+        let _ = self.tx.send(Event::DiscoverProfiles(request));
+    }
     pub fn stop(&mut self) {
         let _ = self.tx.send(Event::Stop);
         if let Some(worker) = self.worker.take() { let _ = worker.join(); }
@@ -178,10 +191,7 @@ fn select(config: &Config, session: Option<u32>) -> Result<Target, String> {
 }
 
 fn cli(config: &Config, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut command = Vec::with_capacity(args.len() + 2);
-    if !config.gpu_id.is_empty() { command.extend(["--gpu-id", config.gpu_id.as_str()]); }
-    command.extend_from_slice(args);
-    run_cli(Path::new(&config.mvolt), &command)
+    mvolt_cli(Path::new(&config.mvolt), &config.gpu_id, args)
 }
 
 fn verify(config: &Config, profile: &str) -> Result<bool, String> {
@@ -311,7 +321,7 @@ impl Engine {
         }
     }
 
-    fn run(mut self, rx: Receiver<Event>, initial: Option<Config>, pending: Arc<AtomicBool>) {
+    fn run(mut self, rx: Receiver<Event>, initial: Option<Config>, pending: Arc<AtomicBool>, profile_result: Arc<Mutex<Option<ProfileResult>>>) {
         self.configure(initial);
         self.reconcile(false);
         loop {
@@ -326,11 +336,13 @@ impl Engine {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let mut force = false;
+            let mut discovery = None;
             for event in first.into_iter().chain(rx.try_iter()) {
                 match event {
                     Event::Configure(config) => self.configure(Some(config)),
                     Event::Wake => {}
                     Event::Reapply => force = true,
+                    Event::DiscoverProfiles(request) => discovery = Some(request),
                     Event::Stop => return,
                 }
             }
@@ -338,6 +350,11 @@ impl Engine {
             // enqueue another wake instead of being lost.
             pending.store(false, Ordering::Release);
             self.reconcile(force);
+            if let Some(request) = discovery {
+                let result = profiles::discover(request.clone());
+                *profile_result.lock().unwrap() = Some(ProfileResult { request, result });
+                unsafe { PostMessageW(self.hwnd as _, WM_PROFILES, 0, 0); }
+            }
         }
     }
 }
